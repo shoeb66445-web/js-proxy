@@ -124,7 +124,7 @@ function get(url, headers, proxy, ms) {
  * Most entries on a public list are dead, so they are raced in batches rather
  * than tried one after another — serially this would exhaust the function's
  * time long before finding the one that works. The winner is remembered per
- * host, because what SonyLiv accepts and what Hotstar accepts need not match.
+ * host, because what SonyLiv accepts and what Hotstar accept need not match.
  *
  * slivcdn.com validates the hdnea token against the source IP; a proxy that
  * passes geolocation but has a flagged datacenter ASN will still 403. Batch
@@ -326,3 +326,4 @@ export default async function handler(req, res) {
   res.setHeader('Cache-Control', upstream.headers.get('cache-control') || 'no-cache');
   return res.status(200).send(Buffer.from(await upstream.arrayBuffer()));
 }
+
