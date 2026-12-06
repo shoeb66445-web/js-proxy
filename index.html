@@ -2705,14 +2705,19 @@
       _playingChannelId = null;
       _playingChannelLogo = ch.logo || null;
 
-      const isDash = /\.mpd(\?|$)/i.test(ch.url);
+      const isDash = Boolean(
+        ch.isDash ||
+        /\.mpd(\?|$)/i.test(ch.url) ||
+        ch.url.includes('live09p.hotstar.com') ||
+        ch.url.includes('adfree.hotstar.com')
+      );
       const drm = (ch.keyId && ch.key) ? { keyId: ch.keyId, key: ch.key } : null;
 
       const base = LOCAL_PROXY || IN_PROXY;
       if (!base) { bbBlocked(ch.name, 0); return; }
 
       if (isDash) {
-        return loadVideo(ch.url, ch.name, { ...(drm || {}), proxy: { base, cookie: activeCookie, ref: activeRef, ua: activeUA } });
+        return loadVideo(ch.url, ch.name, { ...(drm || {}), isDash: true, proxy: { base, cookie: activeCookie, ref: activeRef, ua: activeUA } });
       }
 
       /* For HLS: build a proxied URL carrying the cookie, referer and UA so
@@ -3467,7 +3472,7 @@
       LS.style.display = 'none';
       spin.classList.add('on');
 
-      const type = detectUrlType(url);
+      const type = (drm && drm.isDash) ? 'dash' : detectUrlType(url);
 
       if (type === 'dash') {
         await loadShaka(url, title, drm);
@@ -3963,7 +3968,7 @@
       const url = urlIn.value.trim();
       if (!url) { urlIn.style.borderColor = '#ff4757'; setTimeout(() => urlIn.style.borderColor = '', 2000); return; }
       urlIn.style.borderColor = '';
-      const type = detectUrlType(url);
+      const type = (drm && drm.isDash) ? 'dash' : detectUrlType(url);
       let drm = null;
       if (type === 'dash') {
         const kid = keyIdIn ? keyIdIn.value.trim() : '';

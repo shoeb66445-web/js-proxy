@@ -3,9 +3,12 @@ import { ProxyAgent } from 'undici';
 
 dns.setDefaultResultOrder('ipv4first');
 
+// ── Identity constants ────────────────────────────────────────
+
 const DEFAULT_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36';
 
+/* jcevents.hotstar.com returns 403 to a desktop UA even through residential. */
 const HOTSTAR_UA =
   'Hotstar;in.startv.hotstar/25.02.24.8.11169@Premium Plugx(Android/15)';
 
@@ -13,6 +16,11 @@ const SONY_UA =
   'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36';
 
 const HOTSTAR_M3U_URL = 'https://premiumplugx.com/notimp/hot/hot.php?playlist=1';
+
+// ── Optional residential relay for Hotstar ───────────────────
+const HOTSTAR_RELAY = process.env.HOTSTAR_RELAY || ''; // e.g. "103.x.x.x:3128"
+
+// ── Allow / block lists ──────────────────────────────────────
 
 const ALLOWED = [
   'fancode.com',
@@ -34,30 +42,30 @@ const NEEDS_HOTSTAR_UA = [
   'jcevents.hotstar.com',
   'livetv.hotstar.com',
   'live09p.hotstar.com',
+  'adfree.hotstar.com',
 ];
 
-const NEEDS_SONY_UA = [
-  'slivcdn.com',
-  'sonydaimenew.akamaized.net',
-];
-
-const SONY_ORIGIN   = 'https://www.sonyliv.com';
-const SONY_REFERER  = 'https://www.sonyliv.com/';
-
-const PROXY_LIST =
-  'https://raw.githubusercontent.com/databay-labs/free-proxy-list/master/by-country/in/http.txt';
+const SONY_ORIGIN  = 'https://www.sonyliv.com';
+const SONY_REFERER = 'https://www.sonyliv.com/';
 
 const allowed          = (h) => ALLOWED.some(s => h === s || h.endsWith('.' + s));
 const needsResidential = (h) => NEEDS_RESIDENTIAL.some(s => h === s || h.endsWith('.' + s));
 const needsHotstarUA   = (h) => NEEDS_HOTSTAR_UA.some(s => h === s || h.endsWith('.' + s));
-const needsSonyUA      = (h) => NEEDS_SONY_UA.some(s => h === s || h.endsWith('.' + s));
 const isSlivCDN        = (h) => h === 'slivcdn.com' || h.endsWith('.slivcdn.com');
 const isHotstarHost    = (h) => h === 'hotstar.com' || h.endsWith('.hotstar.com');
+const needsSonyUA      = (h) => isSlivCDN(h) || h === 'sonydaimenew.akamaized.net';
+
+// ── Proxy pool ───────────────────────────────────────────────
+
+const PROXY_LIST =
+  'https://raw.githubusercontent.com/databay-labs/free-proxy-list/master/by-country/in/http.txt';
 
 let pool = { list: [], at: 0 };
-let known = new Map();
-const agentCache = new Map();
-const MAX_AGENTS = 64;
+
+const known          = new Map();
+const PROXY_EVICT_MS = 3000;
+const agentCache     = new Map();
+const MAX_AGENTS     = 64;
 
 function getProxyAgent(proxy, ms) {
   let agent = agentCache.get(proxy);
@@ -76,8 +84,8 @@ function getProxyAgent(proxy, ms) {
 async function proxyList() {
   if (pool.list.length && Date.now() - pool.at < 15 * 60_000) return pool.list;
   try {
-    const r = await fetch(PROXY_LIST, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
-    const txt = await r.text();
+    const r    = await fetch(PROXY_LIST, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+    const txt  = await r.text();
     const list = txt.split(/\r?\n/).map(l => l.trim())
       .filter(l => /^\d{1,3}(\.\d{1,3}){3}:\d{2,5}$/.test(l));
     if (list.length) pool = { list, at: Date.now() };
@@ -93,34 +101,52 @@ function get(url, headers, proxy, ms) {
   return fetch(url, opts);
 }
 
+async function timedGet(url, headers, proxy, timeoutMs) {
+  const t0  = Date.now();
+  const res = await get(url, headers, proxy, timeoutMs);
+  return { res, ms: Date.now() - t0 };
+}
+
 async function findProxy(url, headers, hostname, skip = '') {
   const list = await proxyList();
   if (!list.length) return null;
 
-  const remembered = known.get(hostname);
-  const rest = list.filter(p => p !== remembered && p !== skip);
-  const ordered = remembered && remembered !== skip ? [remembered, ...rest] : rest;
+  const BATCH = isSlivCDN(hostname) ? 12 : 8;
 
-  for (let i = 0; i < Math.min(ordered.length, 48); i += 8) {
-    const batch = ordered.slice(i, i + 8);
+  const entry   = known.get(hostname);
+  const stale   = entry && entry.ms > PROXY_EVICT_MS;
+  const pinned  = entry && !stale && entry.proxy !== skip ? entry.proxy : null;
+  const rest    = list.filter(p => p !== pinned && p !== skip);
+  const ordered = pinned ? [pinned, ...rest] : rest;
+
+  for (let i = 0; i < Math.min(ordered.length, 48); i += BATCH) {
+    const batch = ordered.slice(i, i + BATCH);
     const hit = await Promise.any(batch.map(async (p) => {
-      const r = await get(url, headers, p, 7000);
-      if (!r.ok) {
-        r.body?.cancel?.().catch(() => {});
-        throw new Error(String(r.status));
+      const { res, ms } = await timedGet(url, headers, p, 7000);
+      if (!res.ok) {
+        res.body?.cancel?.().catch(() => {});
+        throw new Error(String(res.status));
       }
-      return { proxy: p, res: r };
+      return { proxy: p, res, ms };
     })).catch(() => null);
-    if (hit) { known.set(hostname, hit.proxy); return hit; }
+
+    if (hit) {
+      known.set(hostname, { proxy: hit.proxy, ms: hit.ms, at: Date.now() });
+      return hit;
+    }
   }
   return null;
 }
+
+// ── CORS helper ──────────────────────────────────────────────
 
 function cors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', '*');
 }
+
+// ── Hotstar M3U feed parser ──────────────────────────────────
 
 function slugId(name) {
   return String(name || '')
@@ -205,6 +231,11 @@ function parseHotstarM3U(text) {
     if (!token && cookie) token = cookie;
     if (!ua && chUa) ua = chUa;
 
+    const dashCdn =
+      url.includes('live09p.hotstar.com') ||
+      url.includes('adfree.hotstar.com') ||
+      /\.mpd(\?|$)/i.test(url);
+
     const baseId = slugId(tvgName || name);
     let id = baseId;
     let n = 2;
@@ -223,8 +254,9 @@ function parseHotstarM3U(text) {
       key,
       cookie,
       ua: chUa || ua || '',
-      ...(ref ? { ref } : {}),
-      ...(origin ? { origin } : {}),
+      ref: ref || 'https://www.hotstar.com/',
+      origin: origin || 'https://www.hotstar.com',
+      isDash: dashCdn,
     });
   }
 
@@ -236,7 +268,7 @@ async function handleHotstarFeed(res) {
     const bust = HOTSTAR_M3U_URL + (HOTSTAR_M3U_URL.includes('?') ? '&' : '?') + '_=' + Date.now();
     const upstream = await fetch(bust, {
       cache: 'no-store',
-      signal: AbortSignal.timeout(10000),
+      signal: AbortSignal.timeout(15000),
       headers: {
         'accept':     'text/plain, */*',
         'user-agent': 'Mozilla/5.0 (Linux; Android 10; Pixel 4) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
@@ -264,6 +296,46 @@ async function handleHotstarFeed(res) {
   }
 }
 
+// ── DASH manifest rewriter ───────────────────────────────────
+
+function rewriteDashXml(xml, manifestUrl) {
+  const dir = manifestUrl.origin + manifestUrl.pathname.slice(0, manifestUrl.pathname.lastIndexOf('/') + 1);
+  const xmlSafeDir = dir.replace(/&/g, '&amp;');
+
+  const toAbs = (ref) => {
+    try {
+      const unescaped = ref.trim().replace(/&amp;/g, '&');
+      return new URL(unescaped, manifestUrl).toString().replace(/&/g, '&amp;');
+    } catch {
+      return ref;
+    }
+  };
+
+  /* Step 1: resolve all existing <BaseURL> values to absolute across MPD, Period, and AdaptationSet levels. */
+  let found = false;
+  let out = xml.replace(/<BaseURL\b([^>]*)>([^<]+)<\/BaseURL>/gi, (_, attrs, u) => {
+    found = true;
+    return `<BaseURL${attrs}>${toAbs(u)}</BaseURL>`;
+  });
+
+  /* Step 2: SegmentTemplate absolute URLs (media and initialization attributes). */
+  out = out.replace(
+    /\b(media|initialization)="(https?:\/\/[^"]+)"/gi,
+    (_, attr, u) => `${attr}="${toAbs(u)}"`
+  );
+  out = out.replace(
+    /\b(media|initialization)='(https?:\/\/[^']+)'/gi,
+    (_, attr, u) => `${attr}='${toAbs(u)}'`
+  );
+
+  /* Step 3: no <BaseURL> at any level — inject at MPD level (v1 fallback). */
+  if (!found) {
+    out = out.replace(/(<MPD\b[^>]*>)/i, `$1<BaseURL>${xmlSafeDir}</BaseURL>`);
+  }
+
+  return out;
+}
+
 function getProxyBase(req) {
   const host = req.headers.host || 'localhost';
   const fwdProto = (req.headers['x-forwarded-proto'] || '').split(',')[0].trim();
@@ -271,6 +343,8 @@ function getProxyBase(req) {
   const proto = fwdProto || (req.socket?.encrypted ? 'https' : (isLocal ? 'http' : 'https'));
   return `${proto}://${host}/api/live-proxy`;
 }
+
+// ── Main handler ─────────────────────────────────────────────
 
 export default async function handler(req, res) {
   cors(res);
@@ -289,6 +363,7 @@ export default async function handler(req, res) {
   if (!/^https?:$/i.test(targetUrl.protocol)) return res.status(400).send('Invalid protocol');
   if (!allowed(targetUrl.hostname)) return res.status(403).send('Host not allowed');
 
+  // ── Per-host identity ──────────────────────────────────────
   let effectiveUA, effectiveRef, effectiveOrigin;
 
   if (needsHotstarUA(targetUrl.hostname)) {
@@ -308,9 +383,9 @@ export default async function handler(req, res) {
     effectiveRef    = ref || SONY_REFERER;
     effectiveOrigin = SONY_ORIGIN;
   } else {
-    effectiveUA     = ua  || DEFAULT_UA;
+    effectiveUA     = ua || DEFAULT_UA;
     const refOrigin = (() => {
-      if (ref) { try { return new URL(ref).origin; } catch { } }
+      if (ref) { try { return new URL(ref).origin; } catch { /* fall */ } }
       return targetUrl.origin;
     })();
     effectiveRef    = ref || targetUrl.origin + '/';
@@ -318,46 +393,73 @@ export default async function handler(req, res) {
   }
 
   const headers = {
-    'User-Agent':    effectiveUA,
-    'Referer':       effectiveRef,
-    'Origin':        effectiveOrigin,
-    'Accept':        '*/*',
+    'User-Agent': effectiveUA,
+    'Referer':    effectiveRef,
+    'Origin':     effectiveOrigin,
+    'Accept':     '*/*',
+    ...(isHotstarHost(targetUrl.hostname) ? {
+      'Accept-Language': 'en-US,en;q=0.9',
+      'Sec-Fetch-Dest':  'empty',
+      'Sec-Fetch-Mode':  'cors',
+      'Sec-Fetch-Site':  'cross-site',
+    } : {}),
     ...(cookie ? { Cookie: cookie } : {}),
   };
 
+  // ── Upstream fetch strategy ────────────────────────────────
   let upstream, usedProxy = '';
+
   try {
     if (via) {
-      const pinned = known.get(targetUrl.hostname) || via;
-      usedProxy = pinned;
+      const entry  = known.get(targetUrl.hostname);
+      const pinned = (entry && entry.ms <= PROXY_EVICT_MS) ? entry.proxy : via;
+
+      let hit = null;
       try {
-        upstream = await get(targetUrl.toString(), headers, pinned, 8000);
-      } catch (e) {
-        console.error(`Proxy ${pinned} failed:`, e.message);
-        upstream = null;
-      }
-      if (!upstream || !upstream.ok) {
-        upstream?.body?.cancel?.().catch(() => {});
-        if (known.get(targetUrl.hostname) === pinned) known.delete(targetUrl.hostname);
-        const hit = await findProxy(targetUrl.toString(), headers, targetUrl.hostname, pinned);
-        if (hit) {
-          upstream = hit.res;
-          usedProxy = hit.proxy;
+        const { res: r, ms } = await timedGet(targetUrl.toString(), headers, pinned, 8000);
+        if (r.ok) {
+          hit = { res: r, proxy: pinned };
+          known.set(targetUrl.hostname, { proxy: pinned, ms, at: Date.now() });
         } else {
-          console.log('All proxies failed, trying direct...');
-          upstream = await get(targetUrl.toString(), headers, null, 15000);
-          usedProxy = '';
+          r.body?.cancel?.().catch(() => {});
+          if (known.get(targetUrl.hostname)?.proxy === pinned) known.delete(targetUrl.hostname);
         }
+      } catch {
+        if (known.get(targetUrl.hostname)?.proxy === pinned) known.delete(targetUrl.hostname);
       }
+
+      if (!hit) {
+        hit = await findProxy(targetUrl.toString(), headers, targetUrl.hostname, pinned);
+      }
+
+      if (hit) { upstream = hit.res; usedProxy = hit.proxy; }
+      else     { upstream = await get(targetUrl.toString(), headers, null, 15000); usedProxy = ''; }
+
+    } else if (isHotstarHost(targetUrl.hostname)) {
+      if (HOTSTAR_RELAY) {
+        try {
+          const { res: r, ms } = await timedGet(targetUrl.toString(), headers, HOTSTAR_RELAY, 6000);
+          if (r.ok) {
+            upstream  = r;
+            usedProxy = HOTSTAR_RELAY;
+            known.set(targetUrl.hostname, { proxy: HOTSTAR_RELAY, ms, at: Date.now() });
+          } else {
+            r.body?.cancel?.().catch(() => {});
+          }
+        } catch { /* fall to pool */ }
+      }
+
+      if (!upstream) {
+        const hit = await findProxy(targetUrl.toString(), headers, targetUrl.hostname);
+        if (hit) { upstream = hit.res; usedProxy = hit.proxy; }
+        else       upstream = await get(targetUrl.toString(), headers, null, 15000);
+      }
+
     } else if (needsResidential(targetUrl.hostname)) {
       const hit = await findProxy(targetUrl.toString(), headers, targetUrl.hostname);
-      if (hit) {
-        upstream = hit.res;
-        usedProxy = hit.proxy;
-      } else {
-        console.log(`No residential proxy found for ${targetUrl.hostname}, trying direct...`);
-        upstream = await get(targetUrl.toString(), headers, null, 15000);
-      }
+      if (hit) { upstream = hit.res; usedProxy = hit.proxy; }
+      else       upstream = await get(targetUrl.toString(), headers, null, 15000);
+
     } else {
       upstream = await get(targetUrl.toString(), headers, null, 15000);
     }
@@ -374,32 +476,29 @@ export default async function handler(req, res) {
     return res.status(upstream?.status || 502).send(body.slice(0, 2000));
   }
 
-  const ct = upstream.headers.get('content-type') || '';
-  const lower = targetUrl.pathname.toLowerCase();
-  const isPlaylist = lower.endsWith('.m3u8') || ct.includes('mpegurl');
-  const isDash = lower.endsWith('.mpd') || ct.includes('dash+xml');
+  const ct             = upstream.headers.get('content-type') || '';
+  const lower          = targetUrl.pathname.toLowerCase();
+  const isM3U8         = lower.endsWith('.m3u8') || ct.includes('mpegurl');
+  const isDashManifest = lower.endsWith('.mpd') || ct.includes('dash+xml');
 
-  if (isDash) {
-    let xml = await upstream.text();
-    const dir = targetUrl.origin + targetUrl.pathname.slice(0, targetUrl.pathname.lastIndexOf('/') + 1);
-    const xmlSafeDir = dir.replace(/&/g, '&amp;');
-    if (!/<BaseURL>\s*https?:/i.test(xml)) {
-      xml = xml.replace(/(<MPD\b[^>]*>)/i, `$1<BaseURL>${xmlSafeDir}</BaseURL>`);
-    }
+  // ── DASH manifest ──────────────────────────────────────────
+  if (isDashManifest) {
+    const xml = await upstream.text();
+    const out = rewriteDashXml(xml, targetUrl);
     res.setHeader('Content-Type', 'application/dash+xml');
     res.setHeader('Cache-Control', 'no-cache');
-    return res.status(200).send(xml);
+    return res.status(200).send(out);
   }
 
-  if (isPlaylist) {
-    const text = await upstream.text();
-    const base = getProxyBase(req);
-
+  // ── HLS playlist ───────────────────────────────────────────
+  if (isM3U8) {
+    const text   = await upstream.text();
+    const base   = getProxyBase(req);
     const extras =
-      (cookie ? '&cookie=' + encodeURIComponent(cookie) : '') +
-      (ref    ? '&ref='    + encodeURIComponent(ref)    : '') +
-      (ua     ? '&ua='     + encodeURIComponent(ua)     : '') +
-      (usedProxy ? '&via=' + encodeURIComponent(usedProxy) : '');
+      (cookie    ? '&cookie=' + encodeURIComponent(cookie)    : '') +
+      (ref       ? '&ref='    + encodeURIComponent(ref)       : '') +
+      (ua        ? '&ua='     + encodeURIComponent(ua)        : '') +
+      (usedProxy ? '&via='    + encodeURIComponent(usedProxy) : '');
 
     const parentQuery = targetUrl.search;
     const toAbs = (r) => {
@@ -431,7 +530,7 @@ export default async function handler(req, res) {
     return res.status(200).send(body);
   }
 
-  // Binary segments/keys: stream directly
+  // ── Segments, keys, everything else ───────────────────────
   res.setHeader('Content-Type', ct || 'application/octet-stream');
   res.setHeader('Cache-Control', upstream.headers.get('cache-control') || 'no-cache');
   return res.status(200).send(Buffer.from(await upstream.arrayBuffer()));

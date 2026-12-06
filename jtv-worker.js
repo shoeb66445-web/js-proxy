@@ -28,16 +28,16 @@ const JTV_JSON = 'https://raw.githubusercontent.com/sportlive18/jio-tv-auto-upda
 const JTV_PLUS = 'https://jtv-plus.jijenoh451.workers.dev/stream/data.json';
 
 export default {
-  async fetch(request, env) {
+  async fetch(request, env, ctx) {
     if (request.method === 'OPTIONS') {
       return new Response(null, { headers: cors() });
     }
 
     const reqUrl = new URL(request.url);
 
-    // Route: ?url= → HLS proxy, ?feed=X → named feed, otherwise JioTV channel feed.
+    // Route: ?url= → HLS/DASH proxy, ?feed=X → named feed, otherwise JioTV channel feed.
     if (reqUrl.searchParams.has('url')) {
-      return handleProxy(reqUrl);
+      return handleProxy(reqUrl, ctx);
     }
     const feed = reqUrl.searchParams.get('feed');
     if (feed === 'sonyliv')  return handleSonyFeed();
@@ -255,10 +255,95 @@ function json(body, status, extra = {}) {
 }
 
 // ────────────────────────────────────────────────────────────
-// 2. HLS CORS PROXY
+// 2. HLS / DASH CORS PROXY  (Hotstar zero-buffer upgrade)
 // ────────────────────────────────────────────────────────────
 
-async function handleProxy(reqUrl) {
+function hotstarHeaders(cookie, ua, ref) {
+  const referer = ref || 'https://www.hotstar.com/';
+  let origin;
+  try { origin = new URL(referer).origin; } catch { origin = 'https://www.hotstar.com'; }
+  return {
+    'Accept':          '*/*',
+    'Accept-Language': 'en-US,en;q=0.9',
+    'User-Agent':      ua ||
+      'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+    'Referer':         referer,
+    'Origin':          origin,
+    'Sec-Fetch-Dest':  'empty',
+    'Sec-Fetch-Mode':  'cors',
+    'Sec-Fetch-Site':  'cross-site',
+    ...(cookie ? { 'Cookie': cookie } : {}),
+  };
+}
+
+function isDash(path, contentType) {
+  return path.endsWith('.mpd') ||
+    (contentType || '').includes('dash+xml') ||
+    (contentType || '').includes('application/xml');
+}
+
+function isHls(path, contentType) {
+  return path.endsWith('.m3u8') ||
+    (contentType || '').includes('mpegurl') ||
+    (contentType || '').includes('vnd.apple.mpegurl');
+}
+
+function rewriteMpd(text, baseUrl, proxyBase, extras = '') {
+  const wrap = (absUrl) => proxyBase + '?url=' + encodeURIComponent(absUrl) + extras;
+  const toAbs = (ref) => {
+    try { return new URL(ref.trim().replace(/&amp;/g, '&'), baseUrl).toString(); } catch { return ref; }
+  };
+
+  let found = false;
+  let out = text.replace(
+    /<BaseURL\b([^>]*)>([^<]+)<\/BaseURL>/gi,
+    (_, attrs, u) => {
+      found = true;
+      return `<BaseURL${attrs}>${wrap(toAbs(u)).replace(/&/g, '&amp;')}</BaseURL>`;
+    }
+  );
+
+  out = out.replace(
+    /\b(media|initialization)="(https?:\/\/[^"]+)"/gi,
+    (_, attr, u) => `${attr}="${wrap(u.replace(/&amp;/g, '&')).replace(/&/g, '&amp;')}"`
+  );
+
+  out = out.replace(
+    /\b(media|initialization)='(https?:\/\/[^']+)'/gi,
+    (_, attr, u) => `${attr}='${wrap(u.replace(/&amp;/g, '&')).replace(/&/g, '&amp;')}'`
+  );
+
+  if (!found) {
+    const dir = baseUrl.origin + baseUrl.pathname.slice(0, baseUrl.pathname.lastIndexOf('/') + 1);
+    out = out.replace(/(<MPD\b[^>]*>)/i, `$1<BaseURL>${wrap(dir).replace(/&/g, '&amp;')}</BaseURL>`);
+  }
+
+  return out;
+}
+
+function prefetchSegments(rewrittenText, proxyBase, extras, cookie, ua, ref, ctx) {
+  if (!ctx || !ctx.waitUntil) return;
+
+  const segmentRe = /https?:\/\/[^\s"'<>]+\.(?:ts|m4s|aac|mp4|fmp4|cmaf)[^\s"'<>]*/gi;
+  const found = [];
+  let m;
+  while ((m = segmentRe.exec(rewrittenText)) !== null && found.length < 2) {
+    found.push(m[0]);
+  }
+  if (!found.length) return;
+
+  const hdrs = hotstarHeaders(cookie, ua, ref);
+  ctx.waitUntil(
+    Promise.allSettled(
+      found.map(url =>
+        fetch(url, { method: 'HEAD', headers: hdrs })
+          .catch(() => { /* prefetch best-effort only */ })
+      )
+    )
+  );
+}
+
+async function handleProxy(reqUrl, ctx) {
   const target = reqUrl.searchParams.get('url');
 
   let targetUrl;
@@ -268,30 +353,33 @@ async function handleProxy(reqUrl) {
     return new Response('Invalid url', { status: 400, headers: cors() });
   }
 
-  /* Optional caller-supplied headers, for CDNs that want more than CORS.
-     Hotstar's live09p and slivcdn both check Cookie, Referer, and Origin
-     together — missing any one of the three answers 403. A browser cannot
-     set Cookie on a cross-origin request (forbidden header name), which is
-     the whole reason those streams need a proxy rather than just a CORS shim. */
   const cookie = reqUrl.searchParams.get('cookie') || '';
   const ref    = reqUrl.searchParams.get('ref')    || '';
   const ua     = reqUrl.searchParams.get('ua')     || '';
 
-  let refOrigin = targetUrl.origin;
-  if (ref) { try { refOrigin = new URL(ref).origin; } catch { /* keep target's */ } }
+  const isHotstarCdn =
+    targetUrl.hostname.includes('hotstar.com') ||
+    targetUrl.hostname.includes('live09p')     ||
+    targetUrl.hostname.includes('adfree');
+
+  const upstreamHeaders = isHotstarCdn
+    ? hotstarHeaders(cookie, ua, ref)
+    : (() => {
+        let refOrigin = targetUrl.origin;
+        if (ref) { try { refOrigin = new URL(ref).origin; } catch { /* keep target's */ } }
+        return {
+          'User-Agent': ua ||
+            'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+          'Referer': ref || targetUrl.origin + '/',
+          'Origin':  refOrigin,
+          'Accept':  '*/*',
+          ...(cookie ? { 'Cookie': cookie } : {}),
+        };
+      })();
 
   let upstream;
   try {
-    upstream = await fetchWithTimeout(targetUrl.toString(), {
-      headers: {
-        'User-Agent': ua ||
-          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
-        'Referer': ref || targetUrl.origin + '/',
-        'Origin':  refOrigin,
-        'Accept':  '*/*',
-        ...(cookie ? { 'Cookie': cookie } : {}),
-      },
-    }, 15000);
+    upstream = await fetchWithTimeout(targetUrl.toString(), { headers: upstreamHeaders }, 15000);
   } catch (e) {
     return new Response(
       'Upstream failed: ' + (e.name === 'AbortError' ? 'timeout' : e.message),
@@ -301,16 +389,12 @@ async function handleProxy(reqUrl) {
 
   const contentType = upstream.headers.get('content-type') || '';
   const path        = targetUrl.pathname.toLowerCase();
-  const isPlaylist  =
-    path.endsWith('.m3u8') ||
-    contentType.includes('mpegurl') ||
-    contentType.includes('vnd.apple.mpegurl');
+  const proxyBase   = reqUrl.origin + reqUrl.pathname;
+  const extras      =
+    (cookie ? '&cookie=' + encodeURIComponent(cookie) : '') +
+    (ref    ? '&ref='    + encodeURIComponent(ref)    : '') +
+    (ua     ? '&ua='     + encodeURIComponent(ua)     : '');
 
-  const proxyBase = reqUrl.origin + reqUrl.pathname;
-
-  /* A refusal is not a playlist, whatever the path says. Hand the failure
-     back as-is so the player sees the actual status rather than a mangled
-     manifest full of proxy URLs. */
   if (!upstream.ok) {
     const body = await upstream.text();
     return new Response(body, {
@@ -319,18 +403,24 @@ async function handleProxy(reqUrl) {
     });
   }
 
-  if (isPlaylist) {
-    const text = await upstream.text();
-    /* The same headers have to ride along on every segment, not just the
-       playlist — the CDN checks each request, and a signed playlist whose
-       segments arrive bare is exactly how a stream loads and then stalls.
-       This is the root cause of "plays for two seconds then 403s" on both
-       slivcdn and Akamai. */
-    const extras =
-      (cookie ? '&cookie=' + encodeURIComponent(cookie) : '') +
-      (ref    ? '&ref='    + encodeURIComponent(ref)    : '') +
-      (ua     ? '&ua='     + encodeURIComponent(ua)     : '');
+  if (isDash(path, contentType)) {
+    const text      = await upstream.text();
+    const rewritten = rewriteMpd(text, targetUrl, proxyBase, extras);
+    prefetchSegments(rewritten, proxyBase, extras, cookie, ua, ref, ctx);
+    return new Response(rewritten, {
+      status: upstream.status,
+      headers: {
+        ...cors(),
+        'Content-Type': 'application/dash+xml',
+        'Cache-Control': 'no-cache',
+      },
+    });
+  }
+
+  if (isHls(path, contentType)) {
+    const text      = await upstream.text();
     const rewritten = rewritePlaylist(text, targetUrl, proxyBase, extras);
+    prefetchSegments(rewritten, proxyBase, extras, cookie, ua, ref, ctx);
     return new Response(rewritten, {
       status: upstream.status,
       headers: {
@@ -767,7 +857,7 @@ async function handleHotstarFeed() {
       'accept':     'text/plain, */*',
       'user-agent': 'Mozilla/5.0 (Linux; Android 10; Pixel 4) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
       'referer':    'https://premiumplugx.com/',
-    }, 10000);
+    }, 15000);
     const text = await res.text();
     if (!res.ok || !text.trim().startsWith('#EXTM3U')) {
       return json({ error: 'hotstar_feed', detail: `HTTP ${res.status}` }, 502);
@@ -865,6 +955,11 @@ function parseHotstarM3U(text) {
     }
     usedIds.add(id);
 
+    const dashCdn =
+      url.includes('live09p.hotstar.com') ||
+      url.includes('adfree.hotstar.com')  ||
+      /\.mpd(\?|$)/i.test(url);
+
     channels.push({
       id,
       name:   tvgName || name,
@@ -875,8 +970,8 @@ function parseHotstarM3U(text) {
       key,
       cookie,
       ua:     chUa || ua || '',
-      ...(ref ? { ref } : {}),
-      ...(origin ? { origin } : {}),
+      ref:    ref || 'https://www.hotstar.com/',
+      isDash: dashCdn,
     });
   }
 
