@@ -216,11 +216,14 @@ async function tryCandidates(url, headers, hostname, candidates, headerMs) {
 function triggerBackgroundSweep(url, headers, hostname, list, startIndex) {
   if (process.env.VERCEL) return;
   const now = Date.now();
+  if ((healthyPool.get(hostname)?.length || 0) >= 5) return;
   if (now - (sweepAt.get(hostname) || 0) < 120_000) return;
   sweepAt.set(hostname, now);
   (async () => {
-    const step = 120;
-    for (let i = startIndex; i < list.length; i += step) {
+    const step = 30;
+    const end = Math.min(list.length, startIndex + 150);
+    for (let i = startIndex; i < end; i += step) {
+      if ((healthyPool.get(hostname)?.length || 0) >= 6) break;
       const slice = list.slice(i, i + step);
       await Promise.allSettled(slice.map(async (p) => {
         try {
