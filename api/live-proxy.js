@@ -1,5 +1,5 @@
 import dns from 'dns';
-import { ProxyAgent } from 'undici';
+import { fetch as undiciFetch, ProxyAgent } from 'undici';
 
 dns.setDefaultResultOrder('ipv4first');
 
@@ -84,7 +84,7 @@ function getProxyAgent(proxy, ms) {
 async function proxyList() {
   if (pool.list.length && Date.now() - pool.at < 15 * 60_000) return pool.list;
   try {
-    const r    = await fetch(PROXY_LIST, { cache: 'no-store', signal: AbortSignal.timeout(8000) });
+    const r    = await undiciFetch(PROXY_LIST, { cache: 'no-store', signal: AbortSignal.timeout(5000) });
     const txt  = await r.text();
     const list = txt.split(/\r?\n/).map(l => l.trim())
       .filter(l => /^\d{1,3}(\.\d{1,3}){3}:\d{2,5}$/.test(l));
@@ -98,7 +98,7 @@ async function proxyList() {
 function get(url, headers, proxy, ms) {
   const opts = { headers, signal: AbortSignal.timeout(ms) };
   if (proxy) opts.dispatcher = getProxyAgent(proxy, ms);
-  return fetch(url, opts);
+  return undiciFetch(url, opts);
 }
 
 async function timedGet(url, headers, proxy, timeoutMs) {
@@ -111,7 +111,9 @@ async function findProxy(url, headers, hostname, skip = '') {
   const list = await proxyList();
   if (!list.length) return null;
 
-  const BATCH = isSlivCDN(hostname) ? 12 : 8;
+  const BATCH    = isSlivCDN(hostname) ? 50 : 65;
+  const PROBE_MS = 2200;
+  const deadline = Date.now() + 8200;
 
   const entry   = known.get(hostname);
   const stale   = entry && entry.ms > PROXY_EVICT_MS;
@@ -119,10 +121,22 @@ async function findProxy(url, headers, hostname, skip = '') {
   const rest    = list.filter(p => p !== pinned && p !== skip);
   const ordered = pinned ? [pinned, ...rest] : rest;
 
-  for (let i = 0; i < Math.min(ordered.length, 48); i += BATCH) {
+  if (pinned) {
+    try {
+      const { res, ms } = await timedGet(url, headers, pinned, 4000);
+      if (res.ok) {
+        known.set(hostname, { proxy: pinned, ms, at: Date.now() });
+        return { proxy: pinned, res, ms };
+      }
+      res.body?.cancel?.().catch(() => {});
+    } catch { /* fall through to batch race */ }
+  }
+
+  for (let i = (pinned ? 1 : 0); i < ordered.length && Date.now() < deadline; i += BATCH) {
     const batch = ordered.slice(i, i + BATCH);
+    const timeout = Math.min(PROBE_MS, Math.max(1200, deadline - Date.now()));
     const hit = await Promise.any(batch.map(async (p) => {
-      const { res, ms } = await timedGet(url, headers, p, 7000);
+      const { res, ms } = await timedGet(url, headers, p, timeout);
       if (!res.ok) {
         res.body?.cancel?.().catch(() => {});
         throw new Error(String(res.status));
@@ -144,6 +158,7 @@ function cors(res) {
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Access-Control-Allow-Methods', 'GET, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', '*');
+  res.setHeader('Access-Control-Expose-Headers', 'X-Proxy-Via, X-Proxy-Upstream, X-Feed-Source, X-Channel-Count');
 }
 
 // ── Hotstar M3U feed parser ──────────────────────────────────
@@ -266,7 +281,7 @@ function parseHotstarM3U(text) {
 async function handleHotstarFeed(res) {
   try {
     const bust = HOTSTAR_M3U_URL + (HOTSTAR_M3U_URL.includes('?') ? '&' : '?') + '_=' + Date.now();
-    const upstream = await fetch(bust, {
+    const upstream = await undiciFetch(bust, {
       cache: 'no-store',
       signal: AbortSignal.timeout(15000),
       headers: {

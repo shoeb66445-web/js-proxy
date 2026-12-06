@@ -3618,8 +3618,13 @@
             return P.base + '?url=' + encodeURIComponent(uri)
               + (P.cookie ? '&cookie=' + encodeURIComponent(P.cookie) : '')
               + (P.ref ? '&ref=' + encodeURIComponent(P.ref) : '')
-              + (P.ua ? '&ua=' + encodeURIComponent(P.ua) : '');
+              + (P.ua ? '&ua=' + encodeURIComponent(P.ua) : '')
+              + (P.via ? '&via=' + encodeURIComponent(P.via) : '');
           });
+        });
+        shakaInst.getNetworkingEngine().registerResponseFilter((type, response) => {
+          const via = response?.headers?.['x-proxy-via'] || response?.headers?.['X-Proxy-Via'];
+          if (via) P.via = via;
         });
       }
 
