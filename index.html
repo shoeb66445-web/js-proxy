@@ -3568,9 +3568,26 @@
       }
       shakaInst = new shaka.Player(vid);
       const cfg = {
-        streaming: { bufferingGoal: 30, rebufferingGoal: 5, retryParameters: { maxAttempts: 6, baseDelay: 800, backoffFactor: 2 }, bufferBehind: 90, ignoreTextStreamFailures: true },
-        manifest: { retryParameters: { maxAttempts: 6, baseDelay: 800 } },
-        abr: { enabled: true },
+        streaming: {
+          bufferingGoal: 24,
+          rebufferingGoal: 2,
+          retryParameters: { maxAttempts: 4, baseDelay: 400, backoffFactor: 1.5, timeout: 10000 },
+          bufferBehind: 60,
+          ignoreTextStreamFailures: true,
+          stallEnabled: true,
+          stallThreshold: 1,
+          stallSkip: 0.2,
+        },
+        manifest: {
+          retryParameters: { maxAttempts: 4, baseDelay: 400, timeout: 10000 },
+        },
+        abr: {
+          enabled: true,
+          defaultBandwidthEstimate: 450000,
+          switchInterval: 6,
+          bandwidthDowngradeTarget: 0.9,
+          bandwidthUpgradeTarget: 0.7,
+        },
       };
       if (drm && drm.keyId && drm.key) {
         cfg.drm = { clearKeys: { [drm.keyId.toLowerCase()]: drm.key.toLowerCase() } };
@@ -3578,21 +3595,13 @@
       }
       shakaInst.configure(cfg);
 
-      /* A DASH manifest asks to be played a fixed distance behind the edge —
-         suggestedPresentationDelay — and these set it to most of a minute.
-         Shaka honours it, so seekable.end is already that far back and the
-         seek below, which looks like it lands two seconds behind live, really
-         lands a minute behind it.
-       
-         Ignoring it moves seekable.end up to the real edge and leaves the
-         distance to us. Applied on its own so that a build of Shaka without
-         these keys logs a warning and carries on, rather than taking the whole
-         configuration down with it. */
+      /* Keep a ~18s live cushion behind the edge for proxied DASH streams so
+         occasional 2-3s proxy latency does not empty the buffer and rebuffer. */
       try {
         shakaInst.configure({
           manifest: {
-            defaultPresentationDelay: 12,
-            dash: { ignoreSuggestedPresentationDelay: true },
+            defaultPresentationDelay: 18,
+            dash: { ignoreSuggestedPresentationDelay: false },
           },
         });
       } catch (e) { console.warn('live-edge config not applied:', e.message); }
@@ -3606,6 +3615,7 @@
          and there is no equivalent pass for a .mpd. */
       if (drm && drm.proxy) {
         const P = drm.proxy;
+        const retryCounts = new Map();
         shakaInst.getNetworkingEngine().registerRequestFilter((type, request) => {
           request.uris = request.uris.map(uri => {
             if (uri.startsWith(P.base)) return uri;      // already ours
@@ -3615,6 +3625,10 @@
                proxy to fetch the proxy. The manifest's BaseURL is what stops
                this arising; this is the guard for when it does. */
             try { if (new URL(uri).origin === location.origin) return uri; } catch { /* not parseable */ }
+            const tries = (retryCounts.get(uri) || 0) + 1;
+            retryCounts.set(uri, tries);
+            if (retryCounts.size > 120) retryCounts.delete(retryCounts.keys().next().value);
+            if (tries > 1) P.via = '';
             return P.base + '?url=' + encodeURIComponent(uri)
               + (P.cookie ? '&cookie=' + encodeURIComponent(P.cookie) : '')
               + (P.ref ? '&ref=' + encodeURIComponent(P.ref) : '')
@@ -3665,7 +3679,9 @@
              slow segment; the proxy in front of these adds a little. */
           if (sk && sk.length > 0) {
             const edge = sk.end(sk.length - 1); _edgeCache = edge; _edgeTS = Date.now();
-            vid.currentTime = Math.max(sk.start(0), edge - 4);
+            if (edge - vid.currentTime > 45 || vid.currentTime < sk.start(0)) {
+              vid.currentTime = Math.max(sk.start(0), edge - 18);
+            }
           }
           updateLiveBadge(); showToast('🔴 Live — ' + title, 2000);
           const _ep = setInterval(() => {
@@ -3904,12 +3920,16 @@
       if (Hls.isSupported()) {
         hlsInst = new Hls({
           enableWorker: true,
-          lowLatencyMode: true,
-          liveSyncDurationCount: 3,
-          liveMaxLatencyDurationCount: 8,
-          maxBufferLength: 60,
+          lowLatencyMode: false,
+          liveSyncDurationCount: 4,
+          liveMaxLatencyDurationCount: 10,
+          maxBufferLength: 45,
           maxMaxBufferLength: 90,
-          backBufferLength: 90,
+          backBufferLength: 60,
+          fragLoadingTimeOut: 12000,
+          manifestLoadingTimeOut: 12000,
+          fragLoadingMaxRetry: 4,
+          fragLoadingRetryDelay: 500,
 
           // ── THE CRITICAL CORS TRACKING FIXES ──
           xhrSetup: function (xhr, url) {

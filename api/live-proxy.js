@@ -63,7 +63,7 @@ const PROXY_LIST =
 let pool = { list: [], at: 0 };
 
 const known          = new Map();
-const PROXY_EVICT_MS = 3000;
+const PROXY_EVICT_MS = 1800;
 const agentCache     = new Map();
 const MAX_AGENTS     = 64;
 
@@ -111,9 +111,9 @@ async function findProxy(url, headers, hostname, skip = '') {
   const list = await proxyList();
   if (!list.length) return null;
 
-  const BATCH    = isSlivCDN(hostname) ? 50 : 65;
-  const PROBE_MS = 2200;
-  const deadline = Date.now() + 8200;
+  const BATCH    = isSlivCDN(hostname) ? 55 : 75;
+  const PROBE_MS = 1800;
+  const deadline = Date.now() + 5500;
 
   const entry   = known.get(hostname);
   const stale   = entry && entry.ms > PROXY_EVICT_MS;
@@ -123,9 +123,10 @@ async function findProxy(url, headers, hostname, skip = '') {
 
   if (pinned) {
     try {
-      const { res, ms } = await timedGet(url, headers, pinned, 4000);
+      const { res, ms } = await timedGet(url, headers, pinned, 2500);
       if (res.ok) {
-        known.set(hostname, { proxy: pinned, ms, at: Date.now() });
+        if (ms > PROXY_EVICT_MS) known.delete(hostname);
+        else known.set(hostname, { proxy: pinned, ms, at: Date.now() });
         return { proxy: pinned, res, ms };
       }
       res.body?.cancel?.().catch(() => {});
@@ -431,10 +432,11 @@ export default async function handler(req, res) {
 
       let hit = null;
       try {
-        const { res: r, ms } = await timedGet(targetUrl.toString(), headers, pinned, 8000);
+        const { res: r, ms } = await timedGet(targetUrl.toString(), headers, pinned, 2500);
         if (r.ok) {
           hit = { res: r, proxy: pinned };
-          known.set(targetUrl.hostname, { proxy: pinned, ms, at: Date.now() });
+          if (ms > PROXY_EVICT_MS) known.delete(targetUrl.hostname);
+          else known.set(targetUrl.hostname, { proxy: pinned, ms, at: Date.now() });
         } else {
           r.body?.cancel?.().catch(() => {});
           if (known.get(targetUrl.hostname)?.proxy === pinned) known.delete(targetUrl.hostname);
@@ -448,12 +450,12 @@ export default async function handler(req, res) {
       }
 
       if (hit) { upstream = hit.res; usedProxy = hit.proxy; }
-      else     { upstream = await get(targetUrl.toString(), headers, null, 15000); usedProxy = ''; }
+      else     { upstream = await get(targetUrl.toString(), headers, null, 4000); usedProxy = ''; }
 
     } else if (isHotstarHost(targetUrl.hostname)) {
       if (HOTSTAR_RELAY) {
         try {
-          const { res: r, ms } = await timedGet(targetUrl.toString(), headers, HOTSTAR_RELAY, 6000);
+          const { res: r, ms } = await timedGet(targetUrl.toString(), headers, HOTSTAR_RELAY, 4000);
           if (r.ok) {
             upstream  = r;
             usedProxy = HOTSTAR_RELAY;
@@ -467,13 +469,13 @@ export default async function handler(req, res) {
       if (!upstream) {
         const hit = await findProxy(targetUrl.toString(), headers, targetUrl.hostname);
         if (hit) { upstream = hit.res; usedProxy = hit.proxy; }
-        else       upstream = await get(targetUrl.toString(), headers, null, 15000);
+        else       upstream = await get(targetUrl.toString(), headers, null, 4000);
       }
 
     } else if (needsResidential(targetUrl.hostname)) {
       const hit = await findProxy(targetUrl.toString(), headers, targetUrl.hostname);
       if (hit) { upstream = hit.res; usedProxy = hit.proxy; }
-      else       upstream = await get(targetUrl.toString(), headers, null, 15000);
+      else       upstream = await get(targetUrl.toString(), headers, null, 4000);
 
     } else {
       upstream = await get(targetUrl.toString(), headers, null, 15000);
