@@ -3571,7 +3571,7 @@
         streaming: {
           bufferingGoal: 24,
           rebufferingGoal: 2,
-          retryParameters: { maxAttempts: 4, baseDelay: 400, backoffFactor: 1.5, timeout: 10000 },
+          retryParameters: { maxAttempts: 4, baseDelay: 400, backoffFactor: 1.5, timeout: 18000 },
           bufferBehind: 60,
           ignoreTextStreamFailures: true,
           stallEnabled: true,
@@ -3579,7 +3579,7 @@
           stallSkip: 0.2,
         },
         manifest: {
-          retryParameters: { maxAttempts: 4, baseDelay: 400, timeout: 10000 },
+          retryParameters: { maxAttempts: 4, baseDelay: 400, timeout: 15000 },
         },
         abr: {
           enabled: true,
@@ -3926,8 +3926,8 @@
           maxBufferLength: 45,
           maxMaxBufferLength: 90,
           backBufferLength: 60,
-          fragLoadingTimeOut: 12000,
-          manifestLoadingTimeOut: 12000,
+          fragLoadingTimeOut: 18000,
+          manifestLoadingTimeOut: 15000,
           fragLoadingMaxRetry: 4,
           fragLoadingRetryDelay: 500,
 

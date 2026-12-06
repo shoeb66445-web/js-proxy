@@ -57,100 +57,231 @@ const needsSonyUA      = (h) => isSlivCDN(h) || h === 'sonydaimenew.akamaized.ne
 
 // ── Proxy pool ───────────────────────────────────────────────
 
-const PROXY_LIST =
-  'https://raw.githubusercontent.com/databay-labs/free-proxy-list/master/by-country/in/http.txt';
+const PROXY_SOURCES = [
+  'https://raw.githubusercontent.com/proxifly/free-proxy-list/main/proxies/countries/IN/data.txt',
+  'https://raw.githubusercontent.com/databay-labs/free-proxy-list/master/by-country/in/http.txt',
+];
 
 let pool = { list: [], at: 0 };
 
-const known          = new Map();
-const PROXY_EVICT_MS = 1800;
-const agentCache     = new Map();
-const MAX_AGENTS     = 64;
+const known          = new Map(); // hostname -> { proxy, ms, at }
+const healthyPool    = new Map(); // hostname -> [{ proxy, ms, at }, ...]
+const inflightProbe  = new Map(); // hostname -> Promise<string|null>
+const PROXY_EVICT_MS = 3800;
+const agentCache     = new Map(); // proxy -> { agent, lastUsed }
+const MAX_AGENTS     = 360;
 
-function getProxyAgent(proxy, ms) {
-  let agent = agentCache.get(proxy);
-  if (agent) return agent;
-  agent = new ProxyAgent({ uri: `http://${proxy}`, connectTimeout: ms });
-  if (agentCache.size >= MAX_AGENTS) {
-    const oldestKey = agentCache.keys().next().value;
-    const oldest = agentCache.get(oldestKey);
-    agentCache.delete(oldestKey);
-    oldest?.close?.().catch(() => {});
+function getProxyAgent(proxy) {
+  let entry = agentCache.get(proxy);
+  if (entry) {
+    entry.lastUsed = Date.now();
+    return entry.agent;
   }
-  agentCache.set(proxy, agent);
+  const agent = new ProxyAgent({
+    uri: `http://${proxy}`,
+    connectTimeout: 2800,
+    headersTimeout: 5000,
+    bodyTimeout: 25000,
+    keepAliveTimeout: 20000,
+    pipelining: 0,
+  });
+  if (agentCache.size >= MAX_AGENTS) {
+    let oldestKey = null;
+    let oldestTime = Infinity;
+    for (const [k, v] of agentCache) {
+      if (v.lastUsed < oldestTime) {
+        oldestTime = v.lastUsed;
+        oldestKey = k;
+      }
+    }
+    if (oldestKey) {
+      const old = agentCache.get(oldestKey);
+      agentCache.delete(oldestKey);
+      old?.agent?.close?.().catch(() => {});
+    }
+  }
+  agentCache.set(proxy, { agent, lastUsed: Date.now() });
   return agent;
 }
 
-async function proxyList() {
-  if (pool.list.length && Date.now() - pool.at < 15 * 60_000) return pool.list;
-  try {
-    const r    = await undiciFetch(PROXY_LIST, { cache: 'no-store', signal: AbortSignal.timeout(5000) });
-    const txt  = await r.text();
-    const list = txt.split(/\r?\n/).map(l => l.trim())
-      .filter(l => /^\d{1,3}(\.\d{1,3}){3}:\d{2,5}$/.test(l));
-    if (list.length) pool = { list, at: Date.now() };
-  } catch (e) {
-    console.error('Failed to fetch proxy list:', e.message);
+function recordHealthy(hostname, proxy, ms) {
+  const now = Date.now();
+  known.set(hostname, { proxy, ms, at: now });
+  const arr = (healthyPool.get(hostname) || []).filter(e => e.proxy !== proxy && now - e.at < 10 * 60_000);
+  arr.push({ proxy, ms, at: now });
+  arr.sort((a, b) => a.ms - b.ms);
+  if (arr.length > 10) arr.length = 10;
+  healthyPool.set(hostname, arr);
+}
+
+function dropHealthy(hostname, proxy) {
+  if (known.get(hostname)?.proxy === proxy) known.delete(hostname);
+  const arr = healthyPool.get(hostname);
+  if (arr) {
+    const next = arr.filter(e => e.proxy !== proxy);
+    if (next.length) healthyPool.set(hostname, next);
+    else healthyPool.delete(hostname);
   }
+}
+
+async function proxyList() {
+  if (pool.list.length && Date.now() - pool.at < 10 * 60_000) return pool.list;
+  const seen = new Set();
+  const list = [];
+  const results = await Promise.allSettled(
+    PROXY_SOURCES.map(async (src) => {
+      const r = await undiciFetch(src, { cache: 'no-store', signal: AbortSignal.timeout(5000) });
+      if (!r.ok) return [];
+      const txt = await r.text();
+      return txt.split(/\r?\n/)
+        .map(l => l.trim().replace(/^http:\/\//i, ''))
+        .filter(l => /^\d{1,3}(\.\d{1,3}){3}:\d{2,5}$/.test(l));
+    })
+  );
+  for (const res of results) {
+    if (res.status !== 'fulfilled') continue;
+    for (const p of res.value) {
+      if (!seen.has(p)) {
+        seen.add(p);
+        list.push(p);
+      }
+    }
+  }
+  if (list.length) pool = { list, at: Date.now() };
   return pool.list;
 }
 
-function get(url, headers, proxy, ms) {
-  const opts = { headers, signal: AbortSignal.timeout(ms) };
-  if (proxy) opts.dispatcher = getProxyAgent(proxy, ms);
-  return undiciFetch(url, opts);
+/* Fetch headers with a fast header deadline, then clear the header timer once
+   headers arrive so multi-megabyte video segments are never aborted mid-body
+   at 2-3 seconds. */
+async function fetchWithHeaderTimeout(url, headers, proxy, headerMs, bodyMs = 25000) {
+  const ctrl = new AbortController();
+  const headerTimer = setTimeout(() => ctrl.abort(new Error('header timeout')), headerMs);
+  const bodyTimer = setTimeout(() => ctrl.abort(new Error('body timeout')), bodyMs);
+  const cleanup = () => {
+    clearTimeout(headerTimer);
+    clearTimeout(bodyTimer);
+  };
+  try {
+    const t0 = Date.now();
+    const opts = { headers, signal: ctrl.signal };
+    if (proxy) opts.dispatcher = getProxyAgent(proxy);
+    const res = await undiciFetch(url, opts);
+    clearTimeout(headerTimer);
+    return { res, ms: Date.now() - t0, cleanup };
+  } catch (e) {
+    cleanup();
+    throw e;
+  }
 }
 
-async function timedGet(url, headers, proxy, timeoutMs) {
-  const t0  = Date.now();
-  const res = await get(url, headers, proxy, timeoutMs);
-  return { res, ms: Date.now() - t0 };
+async function tryCandidates(url, headers, hostname, candidates, headerMs) {
+  if (!candidates.length) return null;
+  const probes = candidates.map(async (p) => {
+    try {
+      const { res, ms, cleanup } = await fetchWithHeaderTimeout(url, headers, p, headerMs);
+      if (res.ok) {
+        if (ms <= PROXY_EVICT_MS) recordHealthy(hostname, p, ms);
+        else dropHealthy(hostname, p);
+        return { proxy: p, res, ms, cleanup };
+      }
+      cleanup();
+      res.body?.cancel?.().catch(() => {});
+      dropHealthy(hostname, p);
+      throw new Error(String(res.status));
+    } catch (e) {
+      dropHealthy(hostname, p);
+      throw e;
+    }
+  });
+
+  const hit = await Promise.any(probes).catch(() => null);
+  if (hit) {
+    probes.forEach(pr => {
+      pr.then(other => {
+        if (other && other.proxy !== hit.proxy) {
+          other.cleanup();
+          other.res.body?.cancel?.().catch(() => {});
+        }
+      }).catch(() => {});
+    });
+  }
+  return hit;
 }
 
 async function findProxy(url, headers, hostname, skip = '') {
+  // 1. Race ranked healthy proxies already discovered for this hostname in parallel.
+  const now = Date.now();
+  const cached = (healthyPool.get(hostname) || [])
+    .filter(e => e.proxy !== skip && now - e.at < 10 * 60_000 && e.ms <= PROXY_EVICT_MS)
+    .map(e => e.proxy);
+  if (cached.length) {
+    const fastHit = await tryCandidates(url, headers, hostname, cached.slice(0, 6), 2600);
+    if (fastHit) return fastHit;
+  }
+
+  // 2. If another request for this hostname is already probing, wait for its winner
+  //    instead of launching duplicate 60-way proxy storms.
+  const activeProbe = inflightProbe.get(hostname);
+  if (activeProbe) {
+    const winnerProxy = await activeProbe;
+    if (winnerProxy && winnerProxy !== skip) {
+      const joined = await tryCandidates(url, headers, hostname, [winnerProxy], 3000);
+      if (joined) return joined;
+    }
+  }
+
   const list = await proxyList();
   if (!list.length) return null;
 
-  const BATCH    = isSlivCDN(hostname) ? 55 : 75;
-  const PROBE_MS = 1800;
-  const deadline = Date.now() + 5500;
+  const BATCH    = isSlivCDN(hostname) ? 50 : 60;
+  const PROBE_MS = 3200;
+  const deadline = Date.now() + (process.env.VERCEL ? 7000 : 12000);
+  const skipSet  = new Set([skip, ...cached]);
+  const ordered  = list.filter(p => !skipSet.has(p));
 
-  const entry   = known.get(hostname);
-  const stale   = entry && entry.ms > PROXY_EVICT_MS;
-  const pinned  = entry && !stale && entry.proxy !== skip ? entry.proxy : null;
-  const rest    = list.filter(p => p !== pinned && p !== skip);
-  const ordered = pinned ? [pinned, ...rest] : rest;
+  let resolveProbe;
+  const probePromise = new Promise(r => { resolveProbe = r; });
+  inflightProbe.set(hostname, probePromise);
 
-  if (pinned) {
-    try {
-      const { res, ms } = await timedGet(url, headers, pinned, 2500);
-      if (res.ok) {
-        if (ms > PROXY_EVICT_MS) known.delete(hostname);
-        else known.set(hostname, { proxy: pinned, ms, at: Date.now() });
-        return { proxy: pinned, res, ms };
+  try {
+    for (let i = 0; i < ordered.length && Date.now() < deadline; i += BATCH) {
+      const batch = ordered.slice(i, i + BATCH);
+      const timeout = Math.min(PROBE_MS, Math.max(1200, deadline - Date.now()));
+      const probes = batch.map(async (p) => {
+        const { res, ms, cleanup } = await fetchWithHeaderTimeout(url, headers, p, timeout);
+        if (!res.ok) {
+          cleanup();
+          res.body?.cancel?.().catch(() => {});
+          throw new Error(String(res.status));
+        }
+        return { proxy: p, res, ms, cleanup };
+      });
+
+      const hit = await Promise.any(probes).catch(() => null);
+      if (hit) {
+        recordHealthy(hostname, hit.proxy, hit.ms);
+        resolveProbe(hit.proxy);
+        // Harvest any other fast 200 responders in this winning batch into healthyPool
+        probes.forEach(pr => {
+          pr.then(other => {
+            if (other && other.proxy !== hit.proxy) {
+              recordHealthy(hostname, other.proxy, other.ms);
+              other.cleanup();
+              other.res.body?.cancel?.().catch(() => {});
+            }
+          }).catch(() => {});
+        });
+        return hit;
       }
-      res.body?.cancel?.().catch(() => {});
-    } catch { /* fall through to batch race */ }
-  }
-
-  for (let i = (pinned ? 1 : 0); i < ordered.length && Date.now() < deadline; i += BATCH) {
-    const batch = ordered.slice(i, i + BATCH);
-    const timeout = Math.min(PROBE_MS, Math.max(1200, deadline - Date.now()));
-    const hit = await Promise.any(batch.map(async (p) => {
-      const { res, ms } = await timedGet(url, headers, p, timeout);
-      if (!res.ok) {
-        res.body?.cancel?.().catch(() => {});
-        throw new Error(String(res.status));
-      }
-      return { proxy: p, res, ms };
-    })).catch(() => null);
-
-    if (hit) {
-      known.set(hostname, { proxy: hit.proxy, ms: hit.ms, at: Date.now() });
-      return hit;
+    }
+    resolveProbe(null);
+    return null;
+  } finally {
+    if (inflightProbe.get(hostname) === probePromise) {
+      inflightProbe.delete(hostname);
     }
   }
-  return null;
 }
 
 // ── CORS helper ──────────────────────────────────────────────
@@ -327,14 +458,12 @@ function rewriteDashXml(xml, manifestUrl) {
     }
   };
 
-  /* Step 1: resolve all existing <BaseURL> values to absolute across MPD, Period, and AdaptationSet levels. */
   let found = false;
   let out = xml.replace(/<BaseURL\b([^>]*)>([^<]+)<\/BaseURL>/gi, (_, attrs, u) => {
     found = true;
     return `<BaseURL${attrs}>${toAbs(u)}</BaseURL>`;
   });
 
-  /* Step 2: SegmentTemplate absolute URLs (media and initialization attributes). */
   out = out.replace(
     /\b(media|initialization)="(https?:\/\/[^"]+)"/gi,
     (_, attr, u) => `${attr}="${toAbs(u)}"`
@@ -344,7 +473,6 @@ function rewriteDashXml(xml, manifestUrl) {
     (_, attr, u) => `${attr}='${toAbs(u)}'`
   );
 
-  /* Step 3: no <BaseURL> at any level — inject at MPD level (v1 fallback). */
   if (!found) {
     out = out.replace(/(<MPD\b[^>]*>)/i, `$1<BaseURL>${xmlSafeDir}</BaseURL>`);
   }
@@ -423,64 +551,78 @@ export default async function handler(req, res) {
   };
 
   // ── Upstream fetch strategy ────────────────────────────────
-  let upstream, usedProxy = '';
+  let upstream, usedProxy = '', cleanup = () => {};
 
   try {
     if (via) {
       const entry  = known.get(targetUrl.hostname);
       const pinned = (entry && entry.ms <= PROXY_EVICT_MS) ? entry.proxy : via;
 
-      let hit = null;
-      try {
-        const { res: r, ms } = await timedGet(targetUrl.toString(), headers, pinned, 2500);
-        if (r.ok) {
-          hit = { res: r, proxy: pinned };
-          if (ms > PROXY_EVICT_MS) known.delete(targetUrl.hostname);
-          else known.set(targetUrl.hostname, { proxy: pinned, ms, at: Date.now() });
-        } else {
-          r.body?.cancel?.().catch(() => {});
-          if (known.get(targetUrl.hostname)?.proxy === pinned) known.delete(targetUrl.hostname);
-        }
-      } catch {
-        if (known.get(targetUrl.hostname)?.proxy === pinned) known.delete(targetUrl.hostname);
-      }
+      let hit = await tryCandidates(targetUrl.toString(), headers, targetUrl.hostname, [pinned], 3200);
 
       if (!hit) {
         hit = await findProxy(targetUrl.toString(), headers, targetUrl.hostname, pinned);
       }
 
-      if (hit) { upstream = hit.res; usedProxy = hit.proxy; }
-      else     { upstream = await get(targetUrl.toString(), headers, null, 4000); usedProxy = ''; }
+      if (hit) {
+        upstream  = hit.res;
+        usedProxy = hit.proxy;
+        cleanup   = hit.cleanup;
+      } else {
+        const direct = await fetchWithHeaderTimeout(targetUrl.toString(), headers, null, 5000);
+        upstream = direct.res;
+        cleanup  = direct.cleanup;
+        usedProxy = '';
+      }
 
     } else if (isHotstarHost(targetUrl.hostname)) {
       if (HOTSTAR_RELAY) {
         try {
-          const { res: r, ms } = await timedGet(targetUrl.toString(), headers, HOTSTAR_RELAY, 4000);
-          if (r.ok) {
-            upstream  = r;
+          const relayHit = await fetchWithHeaderTimeout(targetUrl.toString(), headers, HOTSTAR_RELAY, 4000);
+          if (relayHit.res.ok) {
+            upstream  = relayHit.res;
             usedProxy = HOTSTAR_RELAY;
-            known.set(targetUrl.hostname, { proxy: HOTSTAR_RELAY, ms, at: Date.now() });
+            cleanup   = relayHit.cleanup;
+            recordHealthy(targetUrl.hostname, HOTSTAR_RELAY, relayHit.ms);
           } else {
-            r.body?.cancel?.().catch(() => {});
+            relayHit.cleanup();
+            relayHit.res.body?.cancel?.().catch(() => {});
           }
         } catch { /* fall to pool */ }
       }
 
       if (!upstream) {
         const hit = await findProxy(targetUrl.toString(), headers, targetUrl.hostname);
-        if (hit) { upstream = hit.res; usedProxy = hit.proxy; }
-        else       upstream = await get(targetUrl.toString(), headers, null, 4000);
+        if (hit) {
+          upstream  = hit.res;
+          usedProxy = hit.proxy;
+          cleanup   = hit.cleanup;
+        } else {
+          const direct = await fetchWithHeaderTimeout(targetUrl.toString(), headers, null, 5000);
+          upstream = direct.res;
+          cleanup  = direct.cleanup;
+        }
       }
 
     } else if (needsResidential(targetUrl.hostname)) {
       const hit = await findProxy(targetUrl.toString(), headers, targetUrl.hostname);
-      if (hit) { upstream = hit.res; usedProxy = hit.proxy; }
-      else       upstream = await get(targetUrl.toString(), headers, null, 4000);
+      if (hit) {
+        upstream  = hit.res;
+        usedProxy = hit.proxy;
+        cleanup   = hit.cleanup;
+      } else {
+        const direct = await fetchWithHeaderTimeout(targetUrl.toString(), headers, null, 5000);
+        upstream = direct.res;
+        cleanup  = direct.cleanup;
+      }
 
     } else {
-      upstream = await get(targetUrl.toString(), headers, null, 15000);
+      const direct = await fetchWithHeaderTimeout(targetUrl.toString(), headers, null, 12000);
+      upstream = direct.res;
+      cleanup  = direct.cleanup;
     }
   } catch (e) {
+    cleanup();
     console.error('Fetch error:', e.message);
     return res.status(502).send('Upstream failed: ' + e.message);
   }
@@ -488,7 +630,12 @@ export default async function handler(req, res) {
   if (usedProxy) res.setHeader('X-Proxy-Via', usedProxy);
 
   if (!upstream || !upstream.ok) {
-    const body = upstream ? await upstream.text().catch(() => '') : 'Upstream unreachable';
+    let body = 'Upstream unreachable';
+    try {
+      if (upstream) body = await upstream.text();
+    } catch { /* ignore */ } finally {
+      cleanup();
+    }
     res.setHeader('X-Proxy-Upstream', String(upstream?.status || 0));
     return res.status(upstream?.status || 502).send(body.slice(0, 2000));
   }
@@ -500,55 +647,82 @@ export default async function handler(req, res) {
 
   // ── DASH manifest ──────────────────────────────────────────
   if (isDashManifest) {
-    const xml = await upstream.text();
-    const out = rewriteDashXml(xml, targetUrl);
-    res.setHeader('Content-Type', 'application/dash+xml');
-    res.setHeader('Cache-Control', 'no-cache');
-    return res.status(200).send(out);
+    try {
+      const xml = await upstream.text();
+      const out = rewriteDashXml(xml, targetUrl);
+      res.setHeader('Content-Type', 'application/dash+xml');
+      res.setHeader('Cache-Control', 'no-cache');
+      return res.status(200).send(out);
+    } catch (e) {
+      return res.status(502).send('Manifest read failed: ' + e.message);
+    } finally {
+      cleanup();
+    }
   }
 
   // ── HLS playlist ───────────────────────────────────────────
   if (isM3U8) {
-    const text   = await upstream.text();
-    const base   = getProxyBase(req);
-    const extras =
-      (cookie    ? '&cookie=' + encodeURIComponent(cookie)    : '') +
-      (ref       ? '&ref='    + encodeURIComponent(ref)       : '') +
-      (ua        ? '&ua='     + encodeURIComponent(ua)        : '') +
-      (usedProxy ? '&via='    + encodeURIComponent(usedProxy) : '');
+    try {
+      const text   = await upstream.text();
+      const base   = getProxyBase(req);
+      const extras =
+        (cookie    ? '&cookie=' + encodeURIComponent(cookie)    : '') +
+        (ref       ? '&ref='    + encodeURIComponent(ref)       : '') +
+        (ua        ? '&ua='     + encodeURIComponent(ua)        : '') +
+        (usedProxy ? '&via='    + encodeURIComponent(usedProxy) : '');
 
-    const parentQuery = targetUrl.search;
-    const toAbs = (r) => {
-      try {
-        const u = new URL(r, targetUrl);
-        if (!u.search && parentQuery) u.search = parentQuery;
-        return u.toString();
-      } catch {
-        return null;
-      }
-    };
-    const wrap = (abs) => base + '?url=' + encodeURIComponent(abs) + extras;
+      const parentQuery = targetUrl.search;
+      const toAbs = (r) => {
+        try {
+          const u = new URL(r, targetUrl);
+          if (!u.search && parentQuery) u.search = parentQuery;
+          return u.toString();
+        } catch {
+          return null;
+        }
+      };
+      const wrap = (abs) => base + '?url=' + encodeURIComponent(abs) + extras;
 
-    const body = text.split(/\r?\n/).map((line) => {
-      const t = line.trim();
-      if (!t) return line;
-      if (t.startsWith('#')) {
-        return line.replace(/URI="([^"]+)"/g, (full, u) => {
-          const abs = toAbs(u);
-          return abs ? `URI="${wrap(abs)}"` : full;
-        });
-      }
-      const abs = toAbs(t);
-      return abs ? wrap(abs) : line;
-    }).join('\n');
+      const body = text.split(/\r?\n/).map((line) => {
+        const t = line.trim();
+        if (!t) return line;
+        if (t.startsWith('#')) {
+          return line.replace(/URI="([^"]+)"/g, (full, u) => {
+            const abs = toAbs(u);
+            return abs ? `URI="${wrap(abs)}"` : full;
+          });
+        }
+        const abs = toAbs(t);
+        return abs ? wrap(abs) : line;
+      }).join('\n');
 
-    res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
-    res.setHeader('Cache-Control', 'no-cache');
-    return res.status(200).send(body);
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+      res.setHeader('Cache-Control', 'no-cache');
+      return res.status(200).send(body);
+    } catch (e) {
+      return res.status(502).send('Playlist read failed: ' + e.message);
+    } finally {
+      cleanup();
+    }
   }
 
   // ── Segments, keys, everything else ───────────────────────
   res.setHeader('Content-Type', ct || 'application/octet-stream');
   res.setHeader('Cache-Control', upstream.headers.get('cache-control') || 'no-cache');
-  return res.status(200).send(Buffer.from(await upstream.arrayBuffer()));
+  const cl = upstream.headers.get('content-length');
+  if (cl) res.setHeader('Content-Length', cl);
+
+  if (typeof res.stream === 'function' && upstream.body) {
+    res.status(200);
+    return res.stream(upstream.body, cleanup);
+  }
+
+  try {
+    return res.status(200).send(Buffer.from(await upstream.arrayBuffer()));
+  } catch (e) {
+    if (usedProxy) dropHealthy(targetUrl.hostname, usedProxy);
+    return res.status(502).send('Segment read failed: ' + e.message);
+  } finally {
+    cleanup();
+  }
 }

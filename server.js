@@ -2,6 +2,7 @@ import dns from 'dns';
 import { createServer } from 'http';
 import { readFile } from 'fs/promises';
 import { dirname, join } from 'path';
+import { Readable } from 'stream';
 import { fileURLToPath, URL } from 'url';
 import handler from './api/live-proxy.js';
 
@@ -50,7 +51,7 @@ const server = createServer(async (req, res) => {
     query[key] = value;
   }
 
-  // Create Vercel-compatible req/res objects
+  // Create Vercel-compatible req/res objects with native Web-stream piping support
   const vercelReq = {
     method: req.method,
     url: req.url,
@@ -64,12 +65,32 @@ const server = createServer(async (req, res) => {
     headers: {},
     setHeader(key, value) {
       this.headers[key] = value;
-      res.setHeader(key, value);
+      if (!res.headersSent) res.setHeader(key, value);
     },
     status(code) {
       this.statusCode = code;
-      res.statusCode = code;
+      if (!res.headersSent) res.statusCode = code;
       return this;
+    },
+    stream(webBody, cleanup) {
+      if (!webBody) {
+        cleanup?.();
+        return res.end();
+      }
+      const nodeStream = Readable.fromWeb(webBody);
+      const done = () => cleanup?.();
+      nodeStream.once('end', done);
+      nodeStream.once('close', done);
+      nodeStream.once('error', (err) => {
+        done();
+        console.error('Upstream stream error:', err.message);
+        if (!res.destroyed) res.destroy();
+      });
+      res.once('close', () => {
+        done();
+        if (!nodeStream.destroyed) nodeStream.destroy();
+      });
+      nodeStream.pipe(res);
     },
     send(body) {
       if (Buffer.isBuffer(body)) {
@@ -94,6 +115,8 @@ const server = createServer(async (req, res) => {
     if (!res.headersSent) {
       res.statusCode = 500;
       res.end('Internal Server Error');
+    } else if (!res.destroyed) {
+      res.destroy();
     }
   });
 });
