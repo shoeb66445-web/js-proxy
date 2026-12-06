@@ -2727,12 +2727,17 @@
         : hotstarVia(IN_PROXY, ch.url, activeCookie, activeUA, activeRef);
       try {
         const r = await fetch(via, { signal: AbortSignal.timeout(45000) });
-        const foundVia = r.headers.get('x-proxy-via');
-        r.body?.cancel?.().catch(() => {});
         if (r.ok) {
+          const foundVia = r.headers.get('x-proxy-via');
           const playUrl = (foundVia && !LOCAL_PROXY) ? `${via}&via=${encodeURIComponent(foundVia)}` : via;
+          const m3u8Text = await r.text();
+          if (/^#EXTM3U/m.test(m3u8Text) && Hls.isSupported()) {
+            const blobUrl = URL.createObjectURL(new Blob([m3u8Text], { type: 'application/vnd.apple.mpegurl' }));
+            return loadVideo(blobUrl, ch.name, { isHls: true, revokeBlob: blobUrl, origVia: playUrl });
+          }
           return loadVideo(playUrl, ch.name);
         }
+        r.body?.cancel?.().catch(() => {});
         bbBlocked(ch.name, r.status);
       } catch { bbBlocked(ch.name, 0); }
     }
@@ -3443,6 +3448,10 @@
 
       if (hlsInst) { hlsInst.destroy(); hlsInst = null }
       if (shakaInst) { shakaInst.destroy().catch(() => { }); shakaInst = null }
+      if (_lastDrm && _lastDrm.revokeBlob) {
+        try { URL.revokeObjectURL(_lastDrm.revokeBlob); } catch {}
+        _lastDrm.revokeBlob = null;
+      }
       vid.pause();
       vid.removeAttribute('src');
       vid.load(); // Reset the media element fully
@@ -3476,7 +3485,7 @@
       LS.style.display = 'none';
       spin.classList.add('on');
 
-      const type = (drm && drm.isDash) ? 'dash' : detectUrlType(url);
+      const type = (drm && drm.isDash) ? 'dash' : ((drm && drm.isHls) ? 'hls' : detectUrlType(url));
 
       if (type === 'dash') {
         await loadShaka(url, title, drm);
@@ -3493,6 +3502,9 @@
     function retryLast() {
       if (!_lastUrl) return;
       err.style.display = 'none';
+      if (_lastDrm && _lastDrm.origVia) {
+        return loadVideo(_lastDrm.origVia, _lastTitle, { isHls: true, origVia: _lastDrm.origVia });
+      }
       loadVideo(_lastUrl, _lastTitle, _lastDrm);
     }
 
@@ -3997,7 +4009,7 @@
       const url = urlIn.value.trim();
       if (!url) { urlIn.style.borderColor = '#ff4757'; setTimeout(() => urlIn.style.borderColor = '', 2000); return; }
       urlIn.style.borderColor = '';
-      const type = (drm && drm.isDash) ? 'dash' : detectUrlType(url);
+      const type = detectUrlType(url);
       let drm = null;
       if (type === 'dash') {
         const kid = keyIdIn ? keyIdIn.value.trim() : '';

@@ -68,7 +68,9 @@ const known          = new Map(); // hostname -> { proxy, ms, at }
 const healthyPool    = new Map(); // hostname -> [{ proxy, ms, at }, ...]
 const inflightProbe  = new Map(); // hostname -> Promise<string|null>
 const sweepAt        = new Map(); // hostname -> last background sweep timestamp
+const manifestCache  = new Map(); // cacheKey -> { text, ct, status, proxy, at }
 const PROXY_EVICT_MS = 4500;
+const MANIFEST_TTL   = 2500;
 const agentCache     = new Map(); // proxy -> { agent, lastUsed }
 const MAX_AGENTS     = 500;
 
@@ -244,7 +246,7 @@ async function findProxy(url, headers, hostname, skip = '') {
     .filter(e => e.proxy !== skip && now - e.at < 10 * 60_000 && e.ms <= PROXY_EVICT_MS)
     .map(e => e.proxy);
   if (cached.length) {
-    const fastHit = await tryCandidates(url, headers, hostname, cached.slice(0, 8), 4200);
+    const fastHit = await tryCandidates(url, headers, hostname, cached.slice(0, 8), 2400);
     if (fastHit) return fastHit;
   }
 
@@ -516,6 +518,78 @@ function getProxyBase(req) {
   return `${proto}://${host}/api/live-proxy`;
 }
 
+let warmingActive = false;
+export async function warmHotstarPool() {
+  if (process.env.VERCEL || warmingActive) return;
+  warmingActive = true;
+  try {
+    const bust = HOTSTAR_M3U_URL + (HOTSTAR_M3U_URL.includes('?') ? '&' : '?') + '_=' + Date.now();
+    const [res, list] = await Promise.all([
+      undiciFetch(bust, {
+        cache: 'no-store',
+        signal: AbortSignal.timeout(12000),
+        headers: {
+          'accept': 'text/plain, */*',
+          'user-agent': 'Mozilla/5.0 (Linux; Android 10; Pixel 4) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
+          'referer': 'https://premiumplugx.com/',
+        },
+      }),
+      proxyList(),
+    ]);
+    if (!res.ok || !list.length) return;
+    const text = await res.text();
+    const { channels } = parseHotstarM3U(text);
+    if (!channels.length) return;
+
+    // Pick one representative channel per Hotstar CDN host (jcevents, livetv, live09p)
+    const samples = [];
+    const seenHosts = new Set();
+    for (const ch of channels) {
+      try {
+        const h = new URL(ch.url).hostname;
+        if (!seenHosts.has(h)) {
+          seenHosts.add(h);
+          samples.push({ host: h, ch });
+        }
+      } catch { /* ignore */ }
+    }
+
+    await Promise.allSettled(samples.map(async ({ host, ch }) => {
+      const existing = (healthyPool.get(host) || []).filter(e => Date.now() - e.at < 120_000);
+      if (existing.length >= 4) return;
+
+      const hdrs = {
+        'User-Agent': ch.ua || HOTSTAR_UA,
+        'Referer': ch.ref || 'https://www.hotstar.com/',
+        'Origin': ch.origin || 'https://www.hotstar.com',
+        'Accept': '*/*',
+        'Accept-Language': 'en-US,en;q=0.9',
+        'Sec-Fetch-Dest': 'empty',
+        'Sec-Fetch-Mode': 'cors',
+        'Sec-Fetch-Site': 'cross-site',
+        ...(ch.cookie ? { Cookie: ch.cookie } : {}),
+      };
+
+      for (let i = 0; i < Math.min(list.length, 240); i += 60) {
+        if ((healthyPool.get(host)?.length || 0) >= 6) break;
+        const slice = list.slice(i, i + 60);
+        await Promise.allSettled(slice.map(async (p) => {
+          try {
+            const { res: r, ms, cleanup } = await fetchWithHeaderTimeout(ch.url, hdrs, p, 3500, 5000);
+            if (r.ok) recordHealthy(host, p, ms);
+            cleanup();
+            r.body?.cancel?.().catch(() => {});
+          } catch { /* ignore */ }
+        }));
+      }
+    }));
+  } catch (e) {
+    console.warn('warmHotstarPool skipped:', e.message);
+  } finally {
+    warmingActive = false;
+  }
+}
+
 // ── Main handler ─────────────────────────────────────────────
 
 export default async function handler(req, res) {
@@ -577,6 +651,53 @@ export default async function handler(req, res) {
     } : {}),
     ...(cookie ? { Cookie: cookie } : {}),
   };
+
+  // Serve fresh manifest micro-cache hit immediately (0ms) for rapid retries/preflights
+  const lowerPath = targetUrl.pathname.toLowerCase();
+  const maybeManifest = lowerPath.endsWith('.m3u8') || lowerPath.endsWith('.mpd');
+  const mCacheKey = maybeManifest ? `${targetUrl.toString()}|${cookie}` : '';
+  if (mCacheKey) {
+    const mc = manifestCache.get(mCacheKey);
+    if (mc && Date.now() - mc.at < MANIFEST_TTL) {
+      if (mc.proxy) res.setHeader('X-Proxy-Via', mc.proxy);
+      if (mc.isDash) {
+        const out = rewriteDashXml(mc.text, targetUrl);
+        res.setHeader('Content-Type', 'application/dash+xml');
+        res.setHeader('Cache-Control', 'no-cache');
+        return res.status(200).send(out);
+      }
+      const base = getProxyBase(req);
+      const extras =
+        (cookie   ? '&cookie=' + encodeURIComponent(cookie)   : '') +
+        (ref      ? '&ref='    + encodeURIComponent(ref)      : '') +
+        (ua       ? '&ua='     + encodeURIComponent(ua)       : '') +
+        (mc.proxy ? '&via='    + encodeURIComponent(mc.proxy) : '');
+      const parentQuery = targetUrl.search;
+      const toAbs = (r) => {
+        try {
+          const u = new URL(r, targetUrl);
+          if (!u.search && parentQuery) u.search = parentQuery;
+          return u.toString();
+        } catch { return null; }
+      };
+      const wrap = (abs) => base + '?url=' + encodeURIComponent(abs) + extras;
+      const body = mc.text.split(/\r?\n/).map((line) => {
+        const t = line.trim();
+        if (!t) return line;
+        if (t.startsWith('#')) {
+          return line.replace(/URI="([^"]+)"/g, (full, u) => {
+            const abs = toAbs(u);
+            return abs ? `URI="${wrap(abs)}"` : full;
+          });
+        }
+        const abs = toAbs(t);
+        return abs ? wrap(abs) : line;
+      }).join('\n');
+      res.setHeader('Content-Type', 'application/vnd.apple.mpegurl');
+      res.setHeader('Cache-Control', 'no-cache');
+      return res.status(200).send(body);
+    }
+  }
 
   // ── Upstream fetch strategy ────────────────────────────────
   let upstream, usedProxy = '', cleanup = () => {};
@@ -682,6 +803,10 @@ export default async function handler(req, res) {
   if (isDashManifest) {
     try {
       const xml = await upstream.text();
+      if (mCacheKey) {
+        if (manifestCache.size > 100) manifestCache.delete(manifestCache.keys().next().value);
+        manifestCache.set(mCacheKey, { text: xml, isDash: true, proxy: usedProxy, at: Date.now() });
+      }
       const out = rewriteDashXml(xml, targetUrl);
       res.setHeader('Content-Type', 'application/dash+xml');
       res.setHeader('Cache-Control', 'no-cache');
@@ -696,7 +821,11 @@ export default async function handler(req, res) {
   // ── HLS playlist ───────────────────────────────────────────
   if (isM3U8) {
     try {
-      const text   = await upstream.text();
+      const text = await upstream.text();
+      if (mCacheKey) {
+        if (manifestCache.size > 100) manifestCache.delete(manifestCache.keys().next().value);
+        manifestCache.set(mCacheKey, { text, isDash: false, proxy: usedProxy, at: Date.now() });
+      }
       const base   = getProxyBase(req);
       const extras =
         (cookie    ? '&cookie=' + encodeURIComponent(cookie)    : '') +

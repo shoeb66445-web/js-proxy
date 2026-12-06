@@ -4,7 +4,7 @@ import { readFile } from 'fs/promises';
 import { dirname, join } from 'path';
 import { Readable } from 'stream';
 import { fileURLToPath, URL } from 'url';
-import handler from './api/live-proxy.js';
+import handler, { warmHotstarPool } from './api/live-proxy.js';
 
 dns.setDefaultResultOrder('ipv4first');
 
@@ -123,4 +123,6 @@ const server = createServer(async (req, res) => {
 
 server.listen(PORT, () => {
   console.log(`Server running on port ${PORT}`);
+  warmHotstarPool();
+  setInterval(warmHotstarPool, 120_000).unref();
 });
