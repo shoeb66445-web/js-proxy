@@ -67,9 +67,10 @@ let pool = { list: [], at: 0 };
 const known          = new Map(); // hostname -> { proxy, ms, at }
 const healthyPool    = new Map(); // hostname -> [{ proxy, ms, at }, ...]
 const inflightProbe  = new Map(); // hostname -> Promise<string|null>
-const PROXY_EVICT_MS = 3800;
+const sweepAt        = new Map(); // hostname -> last background sweep timestamp
+const PROXY_EVICT_MS = 4500;
 const agentCache     = new Map(); // proxy -> { agent, lastUsed }
-const MAX_AGENTS     = 360;
+const MAX_AGENTS     = 500;
 
 function getProxyAgent(proxy) {
   let entry = agentCache.get(proxy);
@@ -106,11 +107,14 @@ function getProxyAgent(proxy) {
 
 function recordHealthy(hostname, proxy, ms) {
   const now = Date.now();
-  known.set(hostname, { proxy, ms, at: now });
+  const prev = known.get(hostname);
+  if (!prev || prev.proxy === proxy || ms <= prev.ms || now - prev.at > 60_000) {
+    known.set(hostname, { proxy, ms, at: now });
+  }
   const arr = (healthyPool.get(hostname) || []).filter(e => e.proxy !== proxy && now - e.at < 10 * 60_000);
   arr.push({ proxy, ms, at: now });
   arr.sort((a, b) => a.ms - b.ms);
-  if (arr.length > 10) arr.length = 10;
+  if (arr.length > 15) arr.length = 15;
   healthyPool.set(hostname, arr);
 }
 
@@ -209,6 +213,27 @@ async function tryCandidates(url, headers, hostname, candidates, headerMs) {
   return hit;
 }
 
+function triggerBackgroundSweep(url, headers, hostname, list, startIndex) {
+  if (process.env.VERCEL) return;
+  const now = Date.now();
+  if (now - (sweepAt.get(hostname) || 0) < 120_000) return;
+  sweepAt.set(hostname, now);
+  (async () => {
+    const step = 120;
+    for (let i = startIndex; i < list.length; i += step) {
+      const slice = list.slice(i, i + step);
+      await Promise.allSettled(slice.map(async (p) => {
+        try {
+          const { res, ms, cleanup } = await fetchWithHeaderTimeout(url, headers, p, 3500, 5000);
+          if (res.ok) recordHealthy(hostname, p, ms);
+          cleanup();
+          res.body?.cancel?.().catch(() => {});
+        } catch { /* ignore */ }
+      }));
+    }
+  })().catch(() => {});
+}
+
 async function findProxy(url, headers, hostname, skip = '') {
   // 1. Race ranked healthy proxies already discovered for this hostname in parallel.
   const now = Date.now();
@@ -216,17 +241,17 @@ async function findProxy(url, headers, hostname, skip = '') {
     .filter(e => e.proxy !== skip && now - e.at < 10 * 60_000 && e.ms <= PROXY_EVICT_MS)
     .map(e => e.proxy);
   if (cached.length) {
-    const fastHit = await tryCandidates(url, headers, hostname, cached.slice(0, 6), 2600);
+    const fastHit = await tryCandidates(url, headers, hostname, cached.slice(0, 8), 4200);
     if (fastHit) return fastHit;
   }
 
   // 2. If another request for this hostname is already probing, wait for its winner
-  //    instead of launching duplicate 60-way proxy storms.
+  //    instead of launching duplicate proxy storms.
   const activeProbe = inflightProbe.get(hostname);
   if (activeProbe) {
     const winnerProxy = await activeProbe;
     if (winnerProxy && winnerProxy !== skip) {
-      const joined = await tryCandidates(url, headers, hostname, [winnerProxy], 3000);
+      const joined = await tryCandidates(url, headers, hostname, [winnerProxy], 4200);
       if (joined) return joined;
     }
   }
@@ -234,8 +259,8 @@ async function findProxy(url, headers, hostname, skip = '') {
   const list = await proxyList();
   if (!list.length) return null;
 
-  const BATCH    = isSlivCDN(hostname) ? 50 : 60;
-  const PROBE_MS = 3200;
+  const BATCH    = process.env.VERCEL ? (isSlivCDN(hostname) ? 55 : 65) : 140;
+  const PROBE_MS = process.env.VERCEL ? 3200 : 4000;
   const deadline = Date.now() + (process.env.VERCEL ? 7000 : 12000);
   const skipSet  = new Set([skip, ...cached]);
   const ordered  = list.filter(p => !skipSet.has(p));
@@ -247,7 +272,7 @@ async function findProxy(url, headers, hostname, skip = '') {
   try {
     for (let i = 0; i < ordered.length && Date.now() < deadline; i += BATCH) {
       const batch = ordered.slice(i, i + BATCH);
-      const timeout = Math.min(PROBE_MS, Math.max(1200, deadline - Date.now()));
+      const timeout = Math.min(PROBE_MS, Math.max(1500, deadline - Date.now()));
       const probes = batch.map(async (p) => {
         const { res, ms, cleanup } = await fetchWithHeaderTimeout(url, headers, p, timeout);
         if (!res.ok) {
@@ -262,7 +287,6 @@ async function findProxy(url, headers, hostname, skip = '') {
       if (hit) {
         recordHealthy(hostname, hit.proxy, hit.ms);
         resolveProbe(hit.proxy);
-        // Harvest any other fast 200 responders in this winning batch into healthyPool
         probes.forEach(pr => {
           pr.then(other => {
             if (other && other.proxy !== hit.proxy) {
@@ -272,6 +296,7 @@ async function findProxy(url, headers, hostname, skip = '') {
             }
           }).catch(() => {});
         });
+        triggerBackgroundSweep(url, headers, hostname, ordered, i + BATCH);
         return hit;
       }
     }
@@ -557,8 +582,13 @@ export default async function handler(req, res) {
     if (via) {
       const entry  = known.get(targetUrl.hostname);
       const pinned = (entry && entry.ms <= PROXY_EVICT_MS) ? entry.proxy : via;
+      const backups = (healthyPool.get(targetUrl.hostname) || [])
+        .map(e => e.proxy)
+        .filter(p => p !== pinned)
+        .slice(0, 3);
+      const raceList = [pinned, ...backups];
 
-      let hit = await tryCandidates(targetUrl.toString(), headers, targetUrl.hostname, [pinned], 3200);
+      let hit = await tryCandidates(targetUrl.toString(), headers, targetUrl.hostname, raceList, 4000);
 
       if (!hit) {
         hit = await findProxy(targetUrl.toString(), headers, targetUrl.hostname, pinned);

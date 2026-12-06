@@ -2727,8 +2727,12 @@
         : hotstarVia(IN_PROXY, ch.url, activeCookie, activeUA, activeRef);
       try {
         const r = await fetch(via, { signal: AbortSignal.timeout(45000) });
+        const foundVia = r.headers.get('x-proxy-via');
         r.body?.cancel?.().catch(() => {});
-        if (r.ok) return loadVideo(via, ch.name);
+        if (r.ok) {
+          const playUrl = (foundVia && !LOCAL_PROXY) ? `${via}&via=${encodeURIComponent(foundVia)}` : via;
+          return loadVideo(playUrl, ch.name);
+        }
         bbBlocked(ch.name, r.status);
       } catch { bbBlocked(ch.name, 0); }
     }
