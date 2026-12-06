@@ -1,7 +1,11 @@
 {
   "name": "live-proxy",
   "version": "1.0.0",
+  "type": "module",
   "main": "server.js",
+  "engines": {
+    "node": ">=18"
+  },
   "scripts": {
     "start": "node server.js"
   },

@@ -280,16 +280,24 @@ async function handleProxy(reqUrl) {
   let refOrigin = targetUrl.origin;
   if (ref) { try { refOrigin = new URL(ref).origin; } catch { /* keep target's */ } }
 
-  const upstream = await fetch(targetUrl.toString(), {
-    headers: {
-      'User-Agent': ua ||
-        'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
-      'Referer': ref || targetUrl.origin + '/',
-      'Origin':  refOrigin,
-      'Accept':  '*/*',
-      ...(cookie ? { 'Cookie': cookie } : {}),
-    },
-  });
+  let upstream;
+  try {
+    upstream = await fetchWithTimeout(targetUrl.toString(), {
+      headers: {
+        'User-Agent': ua ||
+          'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0 Safari/537.36',
+        'Referer': ref || targetUrl.origin + '/',
+        'Origin':  refOrigin,
+        'Accept':  '*/*',
+        ...(cookie ? { 'Cookie': cookie } : {}),
+      },
+    }, 15000);
+  } catch (e) {
+    return new Response(
+      'Upstream failed: ' + (e.name === 'AbortError' ? 'timeout' : e.message),
+      { status: 502, headers: cors() }
+    );
+  }
 
   const contentType = upstream.headers.get('content-type') || '';
   const path        = targetUrl.pathname.toLowerCase();
@@ -349,20 +357,28 @@ function rewritePlaylist(text, baseUrl, proxyBase, extras = '') {
      relatively, and resolving a relative reference throws the query away. */
   const parentQuery = baseUrl.search;
   const toAbs = (ref) => {
-    const u = new URL(ref, baseUrl);
-    if (!u.search && parentQuery) u.search = parentQuery;
-    return u.toString();
+    try {
+      const u = new URL(ref, baseUrl);
+      if (!u.search && parentQuery) u.search = parentQuery;
+      return u.toString();
+    } catch {
+      return null;
+    }
   };
 
   return text
-    .split('\n')
+    .split(/\r?\n/)
     .map((line) => {
       const trimmed = line.trim();
       if (!trimmed) return line;
       if (trimmed.startsWith('#')) {
-        return line.replace(/URI="([^"]+)"/g, (_, uri) => `URI="${wrap(toAbs(uri))}"`);
+        return line.replace(/URI="([^"]+)"/g, (full, uri) => {
+          const abs = toAbs(uri);
+          return abs ? `URI="${wrap(abs)}"` : full;
+        });
       }
-      return wrap(toAbs(trimmed));
+      const abs = toAbs(trimmed);
+      return abs ? wrap(abs) : line;
     })
     .join('\n');
 }
@@ -743,7 +759,7 @@ async function handleWillowFeed() {
  * Plain HLS channels (jcevents) need only the cookie.
  * DASH channels (livetv, live09p) also carry keyId + key for ClearKey decryption.
  */
-const HOTSTAR_M3U_URL = 'https://premiumplugx.com/htt/hot.php?playlist=1';
+const HOTSTAR_M3U_URL = 'https://premiumplugx.com/notimp/hot/hot.php?playlist=1';
 
 async function handleHotstarFeed() {
   try {
@@ -751,16 +767,16 @@ async function handleHotstarFeed() {
       'accept':     'text/plain, */*',
       'user-agent': 'Mozilla/5.0 (Linux; Android 10; Pixel 4) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Mobile Safari/537.36',
       'referer':    'https://premiumplugx.com/',
-    });
+    }, 10000);
     const text = await res.text();
     if (!res.ok || !text.trim().startsWith('#EXTM3U')) {
       return json({ error: 'hotstar_feed', detail: `HTTP ${res.status}` }, 502);
     }
 
-    const { token, channels } = parseHotstarM3U(text);
+    const { token, ua, channels } = parseHotstarM3U(text);
     if (!channels.length) return json({ error: 'hotstar_feed', detail: 'parsed 0 channels' }, 502);
 
-    return json({ token, channels }, 200, {
+    return json({ token, ua, channels }, 200, {
       'X-Feed-Source':   'premiumplugx',
       'X-Channel-Count': String(channels.length),
     });
@@ -770,8 +786,9 @@ async function handleHotstarFeed() {
 }
 
 function parseHotstarM3U(text) {
-  const lines    = text.split('\n');
+  const lines    = text.split(/\r?\n/);
   const channels = [];
+  const usedIds  = new Set();
   let token = '', ua = '';
   let i = 0;
 
@@ -780,14 +797,15 @@ function parseHotstarM3U(text) {
 
     if (!line.startsWith('#EXTINF:')) { i++; continue; }
 
-    const attr     = (k) => (new RegExp(k + '="([^"]*)"').exec(line) || [, ''])[1];
-    const tvgName  = attr('tvg-name');
-    const tvgLogo  = attr('tvg-logo');
-    const group    = attr('group-title');
-    const commaIdx = line.lastIndexOf(',');
-    const name     = commaIdx > -1 ? line.slice(commaIdx + 1).trim() : (tvgName || 'Channel');
+    const attr      = (k) => (new RegExp(k + '="([^"]*)"', 'i').exec(line) || [, ''])[1];
+    const tvgName   = attr('tvg-name');
+    const tvgLogo   = attr('tvg-logo');
+    const group     = attr('group-title');
+    const lastQuote = line.lastIndexOf('"');
+    const commaIdx  = line.indexOf(',', lastQuote > -1 ? lastQuote : line.indexOf(':'));
+    const name      = (commaIdx > -1 ? line.slice(commaIdx + 1).trim() : '') || tvgName || 'Channel';
 
-    let keyId = '', key = '', cookie = '', url = '';
+    let keyId = '', key = '', cookie = '', chUa = '', ref = '', origin = '', url = '';
     i++;
 
     while (i < lines.length) {
@@ -795,27 +813,60 @@ function parseHotstarM3U(text) {
 
       if (dl && !dl.startsWith('#')) {
         const pipeIdx = dl.indexOf('?|');
-        url = pipeIdx > -1 ? dl.slice(0, pipeIdx) : dl.split('?')[0];
+        if (pipeIdx > -1) {
+          url = dl.slice(0, pipeIdx);
+          const pipeParams = new URLSearchParams(dl.slice(pipeIdx + 2));
+          if (!cookie && pipeParams.get('cookie')) cookie = pipeParams.get('cookie');
+          if (!ref && pipeParams.get('referer')) ref = pipeParams.get('referer');
+          if (!origin && pipeParams.get('origin')) origin = pipeParams.get('origin');
+          if (!chUa && pipeParams.get('user-agent')) chUa = pipeParams.get('user-agent');
+        } else {
+          url = dl;
+        }
         i++;
         break;
       }
 
       if (dl.startsWith('#KODIPROP:inputstream.adaptive.license_key=')) {
-        const kv    = dl.slice(dl.lastIndexOf('=') + 1);
+        const kv    = dl.slice(dl.indexOf('=') + 1).trim();
         const colon = kv.indexOf(':');
         if (colon > -1) { keyId = kv.slice(0, colon).trim(); key = kv.slice(colon + 1).trim(); }
       } else if (dl.startsWith('#EXTVLCOPT:http-cookie=')) {
         cookie = dl.slice('#EXTVLCOPT:http-cookie='.length).trim();
-        if (!token) token = cookie;
       } else if (dl.startsWith('#EXTVLCOPT:http-user-agent=')) {
-        if (!ua) ua = dl.slice('#EXTVLCOPT:http-user-agent='.length).trim();
+        chUa = dl.slice('#EXTVLCOPT:http-user-agent='.length).trim();
+      } else if (dl.startsWith('#EXTVLCOPT:http-referrer=')) {
+        ref = dl.slice('#EXTVLCOPT:http-referrer='.length).trim();
+      } else if (dl.startsWith('#EXTVLCOPT:http-extra-headers=')) {
+        const hdr = dl.slice('#EXTVLCOPT:http-extra-headers='.length).trim();
+        const m = /^origin\s*:\s*(.+)$/i.exec(hdr);
+        if (m) origin = m[1].trim();
+      } else if (dl.startsWith('#EXTHTTP:')) {
+        try {
+          const obj = JSON.parse(dl.slice('#EXTHTTP:'.length).trim());
+          if (!cookie && obj.Cookie) cookie = String(obj.Cookie);
+          if (!ref && obj.Referer) ref = String(obj.Referer);
+          if (!origin && obj.Origin) origin = String(obj.Origin);
+          if (!chUa && obj['User-Agent']) chUa = String(obj['User-Agent']);
+        } catch { /* ignore malformed #EXTHTTP */ }
       }
       i++;
     }
 
     if (!url || !name) continue;
+    if (!token && cookie) token = cookie;
+    if (!ua && chUa) ua = chUa;
+
+    const baseId = slugId(tvgName || name);
+    let id = baseId;
+    let n = 2;
+    while (usedIds.has(id)) {
+      id = `${baseId}-${n++}`;
+    }
+    usedIds.add(id);
+
     channels.push({
-      id:     slugId(tvgName || name),
+      id,
       name:   tvgName || name,
       logo:   tvgLogo,
       group:  group || 'Other',
@@ -823,7 +874,9 @@ function parseHotstarM3U(text) {
       keyId,
       key,
       cookie,
-      ua:     ua || '',
+      ua:     chUa || ua || '',
+      ...(ref ? { ref } : {}),
+      ...(origin ? { origin } : {}),
     });
   }
 
